@@ -938,32 +938,14 @@ func TestS3DownloadFileObjectGrows(t *testing.T) {
 	}
 	put(1000)
 
-	u, err := url.Parse(s3Url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rp := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: u.Scheme, Host: u.Host})
-
 	// Replace the object with a larger one once it has been stat'ed.
 	var heads atomic.Int32
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rp.ServeHTTP(w, r)
+	s3 := newProxiedS3Repository(t, s3Url, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		next.ServeHTTP(w, r)
 		if r.Method == http.MethodHead && heads.Add(1) == 1 {
 			put(2000)
 		}
-	}))
-	t.Cleanup(proxy.Close)
-	pu, err := url.Parse(proxy.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.Host = pu.Host
-
-	repo, err := NewS3Repository(t.Context(), u.String())
-	if err != nil {
-		t.Fatalf("new S3 backend: %v", err)
-	}
-	s3 := repo.(*s3Repository)
+	})
 
 	// Retrying would take longer than the deadline.
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -985,28 +967,108 @@ func TestS3UploadArchiveNetworkOutage(t *testing.T) {
 	}
 
 	s3Url, _ := createMinIOContainer(t)
-	u, err := url.Parse(s3Url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rp := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: u.Scheme, Host: u.Host})
 
 	// Drop all requests from the second part upload for longer than
 	// minio-go's own retries last (~8.4s).
 	const outage = 10 * time.Second
 	var outageEnd atomic.Int64
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s3 := newProxiedS3Repository(t, s3Url, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
 		if r.URL.Query().Get("partNumber") == "2" {
 			outageEnd.CompareAndSwap(0, time.Now().Add(outage).UnixNano())
 		}
 		if time.Now().UnixNano() < outageEnd.Load() {
-			conn, _, err := http.NewResponseController(w).Hijack()
-			if err == nil {
-				_ = conn.Close()
-			}
+			dropConn(w)
 			return
 		}
-		rp.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
+	})
+	s3.partSize = 5 << 20 // minimum S3 part size
+
+	archive, data := testUploadArchive(t, "archive.tar.gz", 2*int(s3.partSize)+1024)
+	if err := s3.uploadArchive(t.Context(), "snap", archive); err != nil {
+		t.Fatalf("upload archive: %v", err)
+	}
+	if outageEnd.Load() == 0 {
+		t.Fatal("outage was never triggered")
+	}
+	checkS3Object(t, s3, "snap/archive.tar.gz", data)
+}
+
+func TestS3UploadArchiveLostCompleteResponse(t *testing.T) {
+	t.Parallel()
+	if !testDocker(t) {
+		return
+	}
+
+	s3Url, _ := createMinIOContainer(t)
+
+	// Complete the upload, but drop the response.
+	var dropped atomic.Bool
+	s3 := newProxiedS3Repository(t, s3Url, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("uploadId") && dropped.CompareAndSwap(false, true) {
+			next.ServeHTTP(httptest.NewRecorder(), r)
+			dropConn(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+	s3.partSize = 5 << 20
+
+	archive, data := testUploadArchive(t, "archive.tar.gz", int(s3.partSize)+1024)
+	if err := s3.uploadArchive(t.Context(), "snap", archive); err != nil {
+		t.Fatalf("upload archive: %v", err)
+	}
+	if !dropped.Load() {
+		t.Fatal("complete response was never dropped")
+	}
+	checkS3Object(t, s3, "snap/archive.tar.gz", data)
+}
+
+func TestS3UploadArchiveStalledPart(t *testing.T) {
+	t.Parallel()
+	if !testDocker(t) {
+		return
+	}
+
+	s3Url, _ := createMinIOContainer(t)
+
+	// Never answer the first attempt at part 1.
+	var stalled atomic.Bool
+	release := make(chan struct{})
+	s3 := newProxiedS3Repository(t, s3Url, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if r.URL.Query().Get("partNumber") == "1" && stalled.CompareAndSwap(false, true) {
+			<-release
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+	t.Cleanup(func() { close(release) })
+	s3.partSize = 5 << 20
+	s3.uploadIdleTimeout = time.Second
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	archive, data := testUploadArchive(t, "archive.tar.gz", int(s3.partSize)+1024)
+	if err := s3.uploadArchive(ctx, "snap", archive); err != nil {
+		t.Fatalf("upload archive: %v", err)
+	}
+	if !stalled.Load() {
+		t.Fatal("part was never stalled")
+	}
+	checkS3Object(t, s3, "snap/archive.tar.gz", data)
+}
+
+// newProxiedS3Repository returns an S3 repository whose requests go through
+// handler, which is given a reverse proxy to the S3 server as next.
+func newProxiedS3Repository(t *testing.T, s3Url string, handler func(w http.ResponseWriter, r *http.Request, next http.Handler)) *s3Repository {
+	t.Helper()
+	u, err := url.Parse(s3Url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: u.Scheme, Host: u.Host})
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler(w, r, rp)
 	}))
 	t.Cleanup(proxy.Close)
 	pu, err := url.Parse(proxy.URL)
@@ -1014,23 +1076,23 @@ func TestS3UploadArchiveNetworkOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.Host = pu.Host
-
 	repo, err := NewS3Repository(t.Context(), u.String())
 	if err != nil {
 		t.Fatalf("new S3 backend: %v", err)
 	}
-	s3 := repo.(*s3Repository)
-	s3.partSize = 5 << 20 // minimum S3 part size
+	return repo.(*s3Repository)
+}
 
-	archive, data := testUploadArchive(t, "archive.tar.gz", 2*int(s3.partSize)+1024)
-	if err = s3.uploadArchive(t.Context(), "snap", archive); err != nil {
-		t.Fatalf("upload archive: %v", err)
+func dropConn(w http.ResponseWriter) {
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err == nil {
+		_ = conn.Close()
 	}
-	if outageEnd.Load() == 0 {
-		t.Fatal("outage was never triggered")
-	}
+}
 
-	obj, err := s3.minioClient.GetObject(t.Context(), s3.conf.Bucket, "snap/archive.tar.gz", minio.GetObjectOptions{})
+func checkS3Object(t *testing.T, s3 *s3Repository, key string, want []byte) {
+	t.Helper()
+	obj, err := s3.minioClient.GetObject(t.Context(), s3.conf.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		t.Fatalf("get object: %v", err)
 	}
@@ -1039,8 +1101,8 @@ func TestS3UploadArchiveNetworkOutage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read object: %v", err)
 	}
-	if !bytes.Equal(got, data) {
-		t.Fatal("uploaded data mismatch")
+	if !bytes.Equal(got, want) {
+		t.Fatal("object data mismatch")
 	}
 }
 

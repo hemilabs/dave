@@ -7,9 +7,8 @@ package dave
 import (
 	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // S3 Content-MD5 and ETags are MD5.
+	"crypto/md5" //nolint:gosec // S3 Content-MD5 is MD5.
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +21,6 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +38,12 @@ const (
 	maxUploadParts     = 10000
 	uploadConcurrency  = 4
 	uploadRetryTimeout = 2 * time.Minute
+	uploadIdleTimeout  = time.Minute
 	cleanupTimeout     = 2 * time.Minute
+
+	// uploadNonceKey is the metadata key of a random nonce identifying an
+	// archive upload.
+	uploadNonceKey = "Dave-Upload-Nonce"
 )
 
 // permanentS3Codes are S3 error codes which are not worth retrying.
@@ -56,6 +59,8 @@ var permanentS3Codes = []string{
 var (
 	ErrNoS3URLPath     = errors.New("s3 URL missing bucket path")
 	ErrInvalidPartFile = errors.New("invalid partial file")
+
+	errUploadStalled = errors.New("upload stalled")
 )
 
 // s3Config is the configuration for interacting with S3-compatible storage.
@@ -122,8 +127,9 @@ type s3Repository struct {
 	minioClient *minio.Client
 
 	// testing overrides
-	retryMinDelay time.Duration
-	partSize      int64
+	retryMinDelay     time.Duration
+	partSize          int64
+	uploadIdleTimeout time.Duration
 }
 
 var _ Repository = (*s3Repository)(nil)
@@ -162,10 +168,11 @@ func NewS3Repository(_ context.Context, s string) (Repository, error) {
 	}
 
 	return &s3Repository{
-		conf:          conf,
-		minioClient:   minioClient,
-		retryMinDelay: retryMinDelay,
-		partSize:      uploadPartSize,
+		conf:              conf,
+		minioClient:       minioClient,
+		retryMinDelay:     retryMinDelay,
+		uploadIdleTimeout: uploadIdleTimeout,
+		partSize:          uploadPartSize,
 	}, nil
 }
 
@@ -590,9 +597,11 @@ func (s *s3Repository) uploadArchive(ctx context.Context, snapshotID string, arc
 	size := info.Size()
 
 	core := minio.Core{Client: s.minioClient}
+	nonce := genID()
 	opts := minio.PutObjectOptions{
 		ContentType:  archive.Compression.contentType(),
 		StorageClass: s.conf.StorageClass,
+		UserMetadata: map[string]string{uploadNonceKey: nonce},
 	}
 	var uploadID string
 	err = s.retry(ctx, "create upload "+objectPath, uploadRetryTimeout, func(ctx context.Context) (_ bool, err error) {
@@ -615,15 +624,17 @@ func (s *s3Repository) uploadArchive(ctx context.Context, snapshotID string, arc
 	slog.Info("Uploading archive", "object", objectPath, "size", size, "parts", numParts)
 
 	parts := make([]minio.CompletePart, numParts)
-	partMD5s := make([][]byte, numParts)
 	errg, ectx := errgroup.WithContext(ctx)
 	errg.SetLimit(uploadConcurrency)
 	for i := range numParts {
 		errg.Go(func() (err error) {
+			if err = ectx.Err(); err != nil {
+				return err
+			}
 			off := int64(i) * partSize
 			r := io.NewSectionReader(f, off, min(partSize, size-off))
 			parts[i].PartNumber = i + 1
-			parts[i].ETag, partMD5s[i], err = s.uploadPart(ectx, core, objectPath, uploadID, i+1, r)
+			parts[i].ETag, err = s.uploadPart(ectx, core, objectPath, uploadID, i+1, r)
 			return err
 		})
 	}
@@ -631,48 +642,72 @@ func (s *s3Repository) uploadArchive(ctx context.Context, snapshotID string, arc
 		return err
 	}
 
-	var retried bool
 	return s.retry(ctx, "complete upload "+objectPath, uploadRetryTimeout, func(ctx context.Context) (bool, error) {
 		_, err := core.CompleteMultipartUpload(ctx, s.conf.Bucket, objectPath, uploadID, parts, opts)
-		if retried && minio.ToErrorResponse(err).Code == minio.NoSuchUpload {
-			// A previous attempt may have completed but lost its response.
-			info, serr := s.minioClient.StatObject(ctx, s.conf.Bucket, objectPath, minio.StatObjectOptions{})
-			if serr == nil && strings.Trim(info.ETag, `"`) == multipartETag(partMD5s) {
-				return false, nil
-			}
+		if minio.ToErrorResponse(err).Code != minio.NoSuchUpload {
+			return false, err
 		}
-		retried = true
+
+		// The upload may have completed but lost its response.
+		info, serr := s.minioClient.StatObject(ctx, s.conf.Bucket, objectPath, minio.StatObjectOptions{})
+		switch {
+		case minio.ToErrorResponse(serr).Code == minio.NoSuchKey:
+			return false, err
+		case serr != nil:
+			return false, serr
+		case info.Size == size && info.UserMetadata[uploadNonceKey] == nonce:
+			return false, nil
+		}
 		return false, err
 	})
 }
 
-// uploadPart uploads a part of a multipart upload, returning its ETag and MD5.
-func (s *s3Repository) uploadPart(ctx context.Context, core minio.Core, objectPath, uploadID string, partNumber int, r *io.SectionReader) (string, []byte, error) {
-	h := md5.New() //nolint:gosec // S3 Content-MD5 and ETags are MD5.
+// uploadPart uploads a part of a multipart upload, returning its ETag. An
+// attempt is cancelled once no data has been sent for uploadIdleTimeout.
+func (s *s3Repository) uploadPart(ctx context.Context, core minio.Core, objectPath, uploadID string, partNumber int, r *io.SectionReader) (string, error) {
+	h := md5.New() //nolint:gosec // S3 Content-MD5 is MD5.
 	if _, err := io.Copy(h, r); err != nil {
-		return "", nil, fmt.Errorf("hash part %d: %w", partNumber, err)
+		return "", fmt.Errorf("hash part %d: %w", partNumber, err)
 	}
-	sum := h.Sum(nil)
+	md5Base64 := base64.StdEncoding.EncodeToString(h.Sum(nil))
 
 	var etag string
 	op := fmt.Sprintf("upload part %d of %s", partNumber, objectPath)
-	err := s.retry(ctx, op, uploadRetryTimeout, func(ctx context.Context) (bool, error) {
+	err := s.retry(ctx, op, 0, func(ctx context.Context) (bool, error) {
+		ctx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		timer := time.AfterFunc(s.uploadIdleTimeout, func() { cancel(errUploadStalled) })
+		defer timer.Stop()
+
+		body := &idleReader{
+			SectionReader: io.NewSectionReader(r, 0, r.Size()),
+			timer:         timer,
+			timeout:       s.uploadIdleTimeout,
+		}
 		part, err := core.PutObjectPart(ctx, s.conf.Bucket, objectPath, uploadID, partNumber,
-			io.NewSectionReader(r, 0, r.Size()), r.Size(), minio.PutObjectPartOptions{
-				Md5Base64:            base64.StdEncoding.EncodeToString(sum),
+			body, r.Size(), minio.PutObjectPartOptions{
+				Md5Base64:            md5Base64,
 				DisableContentSha256: true,
 			})
+		if err != nil && errors.Is(context.Cause(ctx), errUploadStalled) {
+			err = errUploadStalled
+		}
 		etag = part.ETag
 		return false, err
 	})
-	return etag, sum, err
+	return etag, err
 }
 
-// multipartETag returns the ETag S3 gives an object completed from parts with
-// the given MD5 sums.
-func multipartETag(partMD5s [][]byte) string {
-	sum := md5.Sum(bytes.Join(partMD5s, nil)) //nolint:gosec // S3 multipart ETags are MD5.
-	return hex.EncodeToString(sum[:]) + "-" + strconv.Itoa(len(partMD5s))
+// idleReader resets timer to timeout on every read.
+type idleReader struct {
+	*io.SectionReader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	r.timer.Reset(r.timeout)
+	return r.SectionReader.Read(p)
 }
 
 // abortUpload aborts a multipart upload, so its parts are not left behind.
