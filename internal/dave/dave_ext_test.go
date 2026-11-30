@@ -11,9 +11,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -910,6 +913,196 @@ func TestS3DownloadFileResume(t *testing.T) {
 	}
 	if !bytes.Equal(got, data) {
 		t.Fatal("downloaded data mismatch")
+	}
+}
+
+func TestS3DownloadFileObjectGrows(t *testing.T) {
+	t.Parallel()
+	if !testDocker(t) {
+		return
+	}
+
+	s3Url, _ := createMinIOContainer(t)
+	direct, err := NewS3Repository(t.Context(), s3Url)
+	if err != nil {
+		t.Fatalf("new S3 backend: %v", err)
+	}
+	minioClient := direct.(*s3Repository).minioClient
+	bucket := direct.(*s3Repository).conf.Bucket
+	put := func(size int) {
+		_, err := minioClient.PutObject(t.Context(), bucket, "snap/archive",
+			bytes.NewReader(make([]byte, size)), int64(size), minio.PutObjectOptions{})
+		if err != nil {
+			t.Errorf("put object: %v", err)
+		}
+	}
+	put(1000)
+
+	// Replace the object with a larger one once it has been stat'ed.
+	var heads atomic.Int32
+	s3 := newProxiedS3Repository(t, s3Url, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		next.ServeHTTP(w, r)
+		if r.Method == http.MethodHead && heads.Add(1) == 1 {
+			put(2000)
+		}
+	})
+
+	// Retrying would take longer than the deadline.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	filename := filepath.Join(t.TempDir(), "archive")
+	err = s3.downloadFile(ctx, "snap", "archive", filename)
+	if !errors.Is(err, ErrInvalidPartFile) {
+		t.Fatalf("expected %v, got %v", ErrInvalidPartFile, err)
+	}
+	if _, err = os.Stat(filename + ".snap.part"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("part file not removed: %v", err)
+	}
+}
+
+func TestS3UploadArchiveNetworkOutage(t *testing.T) {
+	t.Parallel()
+	if !testDocker(t) {
+		return
+	}
+
+	s3Url, _ := createMinIOContainer(t)
+
+	// Drop all requests from the second part upload for longer than
+	// minio-go's own retries last (~8.4s).
+	const outage = 10 * time.Second
+	var outageEnd atomic.Int64
+	s3 := newProxiedS3Repository(t, s3Url, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if r.URL.Query().Get("partNumber") == "2" {
+			outageEnd.CompareAndSwap(0, time.Now().Add(outage).UnixNano())
+		}
+		if time.Now().UnixNano() < outageEnd.Load() {
+			dropConn(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+	s3.partSize = 5 << 20 // minimum S3 part size
+
+	archive, data := testUploadArchive(t, "archive.tar.gz", 2*int(s3.partSize)+1024)
+	if err := s3.uploadArchive(t.Context(), "snap", archive); err != nil {
+		t.Fatalf("upload archive: %v", err)
+	}
+	if outageEnd.Load() == 0 {
+		t.Fatal("outage was never triggered")
+	}
+	checkS3Object(t, s3, "snap/archive.tar.gz", data)
+}
+
+func TestS3UploadArchiveLostCompleteResponse(t *testing.T) {
+	t.Parallel()
+	if !testDocker(t) {
+		return
+	}
+
+	s3Url, _ := createMinIOContainer(t)
+
+	// Complete the upload, but drop the response.
+	var dropped atomic.Bool
+	s3 := newProxiedS3Repository(t, s3Url, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("uploadId") && dropped.CompareAndSwap(false, true) {
+			next.ServeHTTP(httptest.NewRecorder(), r)
+			dropConn(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+	s3.partSize = 5 << 20
+
+	archive, data := testUploadArchive(t, "archive.tar.gz", int(s3.partSize)+1024)
+	if err := s3.uploadArchive(t.Context(), "snap", archive); err != nil {
+		t.Fatalf("upload archive: %v", err)
+	}
+	if !dropped.Load() {
+		t.Fatal("complete response was never dropped")
+	}
+	checkS3Object(t, s3, "snap/archive.tar.gz", data)
+}
+
+func TestS3UploadArchiveStalledPart(t *testing.T) {
+	t.Parallel()
+	if !testDocker(t) {
+		return
+	}
+
+	s3Url, _ := createMinIOContainer(t)
+
+	// Never answer the first attempt at part 1.
+	var stalled atomic.Bool
+	release := make(chan struct{})
+	s3 := newProxiedS3Repository(t, s3Url, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if r.URL.Query().Get("partNumber") == "1" && stalled.CompareAndSwap(false, true) {
+			<-release
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+	t.Cleanup(func() { close(release) })
+	s3.partSize = 5 << 20
+	s3.uploadIdleTimeout = time.Second
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	archive, data := testUploadArchive(t, "archive.tar.gz", int(s3.partSize)+1024)
+	if err := s3.uploadArchive(ctx, "snap", archive); err != nil {
+		t.Fatalf("upload archive: %v", err)
+	}
+	if !stalled.Load() {
+		t.Fatal("part was never stalled")
+	}
+	checkS3Object(t, s3, "snap/archive.tar.gz", data)
+}
+
+// newProxiedS3Repository returns an S3 repository whose requests go through
+// handler, which is given a reverse proxy to the S3 server as next.
+func newProxiedS3Repository(t *testing.T, s3Url string, handler func(w http.ResponseWriter, r *http.Request, next http.Handler)) *s3Repository {
+	t.Helper()
+	u, err := url.Parse(s3Url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: u.Scheme, Host: u.Host})
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler(w, r, rp)
+	}))
+	t.Cleanup(proxy.Close)
+	pu, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Host = pu.Host
+	repo, err := NewS3Repository(t.Context(), u.String())
+	if err != nil {
+		t.Fatalf("new S3 backend: %v", err)
+	}
+	return repo.(*s3Repository)
+}
+
+func dropConn(w http.ResponseWriter) {
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err == nil {
+		_ = conn.Close()
+	}
+}
+
+func checkS3Object(t *testing.T, s3 *s3Repository, key string, want []byte) {
+	t.Helper()
+	obj, err := s3.minioClient.GetObject(t.Context(), s3.conf.Bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		t.Fatalf("get object: %v", err)
+	}
+	defer obj.Close()
+	got, err := io.ReadAll(obj)
+	if err != nil {
+		t.Fatalf("read object: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("object data mismatch")
 	}
 }
 
